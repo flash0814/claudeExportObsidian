@@ -280,29 +280,43 @@
     }
 
     // Pass 2: line-anchor search — find ANY line from selection in raw content
+    // Score all anchors, return the best match (not the first passing threshold)
     const lines = needle.split('\n').map(l => l.trim()).filter(l => l.length >= 4);
     if (lines.length > 0) {
+      let bestIdx = -1, bestHits = 0;
+      const threshold = Math.max(1, Math.floor(lines.length / 3));
       for (let i = 0; i < messages.length; i++) {
         if (!messages[i].content) continue;
         const hitCount = lines.filter(l => messages[i].content.includes(l)).length;
-        if (hitCount >= Math.max(1, Math.floor(lines.length / 3))) {
-          console.log(PREFIX, `Line-anchor match → Anchor ${i} (${hitCount}/${lines.length} lines hit)`);
-          return i;
+        if (hitCount >= threshold && hitCount > bestHits) {
+          bestHits = hitCount;
+          bestIdx = i;
         }
+      }
+      if (bestIdx !== -1) {
+        console.log(PREFIX, `Line-anchor match → Anchor ${bestIdx} (${bestHits}/${lines.length} lines hit)`);
+        return bestIdx;
       }
     }
 
     // Pass 3: table cell match — DOM tables use tabs, raw markdown uses pipes
+    // Score all anchors, return the best match (not the first passing threshold)
     if (needle.includes('\t')) {
       const cells = extractTableCells(needle);
       if (cells.length >= 2) {
+        let bestIdx = -1, bestHits = 0;
+        const threshold = Math.max(2, Math.floor(cells.length / 3));
         for (let i = 0; i < messages.length; i++) {
           if (!messages[i].content) continue;
           const hitCount = cells.filter(c => messages[i].content.includes(c)).length;
-          if (hitCount >= Math.max(2, Math.floor(cells.length / 3))) {
-            console.log(PREFIX, `Table cell match → Anchor ${i} (${hitCount}/${cells.length} cells hit)`);
-            return i;
+          if (hitCount >= threshold && hitCount > bestHits) {
+            bestHits = hitCount;
+            bestIdx = i;
           }
+        }
+        if (bestIdx !== -1) {
+          console.log(PREFIX, `Table cell match → Anchor ${bestIdx} (${bestHits}/${cells.length} cells hit)`);
+          return bestIdx;
         }
       }
     }
@@ -564,7 +578,8 @@
       .filter(cell => cell.length >= 2);
   }
 
-  // Find the table block in raw markdown that best matches the selected cells
+  // Find the table block in raw markdown that best matches the selected cells,
+  // then narrow down to only the selected rows (not the entire table)
   function tableMatch(needle, raw) {
     const cells = extractTableCells(needle);
     if (cells.length < 2) return null;
@@ -587,7 +602,7 @@
     }
     if (tableStart !== -1) tables.push({ start: tableStart, end: charPos - 1 });
 
-    // Score each table block by how many cells it contains
+    // Score each table block, pick the best
     let bestTable = null;
     let bestScore = 0;
     for (const table of tables) {
@@ -599,10 +614,52 @@
       }
     }
 
-    if (bestTable && bestScore >= Math.max(2, Math.floor(cells.length / 3))) {
-      return bestTable;
+    if (!bestTable || bestScore < Math.max(2, Math.floor(cells.length / 3))) return null;
+
+    // Narrow down to selected rows within the matched table
+    const selectedRows = needle.split('\n')
+      .map(row => row.split('\t').map(c => c.trim()).filter(c => c.length >= 2))
+      .filter(row => row.length >= 1);
+
+    if (selectedRows.length === 0) return bestTable;
+
+    const tableText = raw.slice(bestTable.start, bestTable.end);
+    const tableLines = tableText.split('\n').filter(l => l.length > 0);
+    const isSeparator = (line) => /^\|[\s\-:]+\|/.test(line.trim());
+
+    // Match each markdown table row against selected rows
+    let firstMatch = -1, lastMatch = -1;
+    for (let ti = 0; ti < tableLines.length; ti++) {
+      if (isSeparator(tableLines[ti])) continue;
+      for (const selRow of selectedRows) {
+        const hitCount = selRow.filter(sc => tableLines[ti].includes(sc)).length;
+        if (hitCount >= Math.max(1, Math.ceil(selRow.length / 2))) {
+          if (firstMatch === -1) firstMatch = ti;
+          lastMatch = ti;
+          break;
+        }
+      }
     }
-    return null;
+
+    if (firstMatch === -1) return bestTable; // fallback
+
+    // Always include header (line 0) + separator for valid markdown table output
+    const startIdx = 0;
+    const endIdx = lastMatch;
+
+    // Calculate char range within the table
+    let pos = 0, rangeEnd = 0;
+    for (let ti = 0; ti < tableLines.length; ti++) {
+      if (ti === endIdx) {
+        rangeEnd = pos + tableLines[ti].length;
+        if (pos + tableLines[ti].length + 1 <= tableText.length) rangeEnd++;
+        break;
+      }
+      pos += tableLines[ti].length + 1;
+    }
+
+    console.log(PREFIX, `tableMatch: narrowed to lines 0..${endIdx} of ${tableLines.length} (${selectedRows.length} selected rows)`);
+    return { start: bestTable.start, end: Math.min(bestTable.start + rangeEnd, bestTable.end) };
   }
 
   // ── Clipboard ──────────────────────────────────────────────────
