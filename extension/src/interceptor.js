@@ -4,7 +4,7 @@
   'use strict';
 
   const PREFIX = '[Claude Export]';
-  const originalFetch = window.fetch;
+  const nativeFetch = window.fetch;
 
   // Debug: expose raw API data for console inspection
   window.__claudeExportDebug = { rawHistory: null, messages: [], sseEvents: [], lastExport: null };
@@ -17,26 +17,84 @@
     }
   });
 
-  window.fetch = async function (...args) {
-    const [input, init] = args;
-    const url = typeof input === 'string' ? input : input?.url || '';
-    const method = (init?.method || 'GET').toUpperCase();
+  // ── Resilient fetch patch ─────────────────────────────────────
+  //    Simple monkey-patch with polling to re-wrap if a page framework
+  //    overwrites window.fetch. No defineProperty — avoids infinite loops.
+  //    If we miss the history fetch during the overwrite window, we
+  //    re-fetch it manually after page load.
 
-    const response = await originalFetch.apply(this, args);
+  function wrapFetch(targetFetch) {
+    const wrapped = async function (...args) {
+      const [input, init] = args;
+      const url = typeof input === 'string' ? input : input?.url || '';
+      const method = (init?.method || 'GET').toUpperCase();
 
-    // --- History load: GET chat_conversations/{id} ---
-    if (method === 'GET' && /\/chat_conversations\/[^/]+$/.test(url)) {
-      handleHistoryResponse(response.clone(), url);
+      const response = await targetFetch.apply(this, args);
+
+      // --- History load: GET chat_conversations/{id} ---
+      if (method === 'GET' && /\/chat_conversations\/[^/]+$/.test(url)) {
+        handleHistoryResponse(response.clone(), url);
+      }
+
+      // --- New reply: POST completion ---
+      if (method === 'POST' && url.includes('/completion')) {
+        handleUserMessage(init?.body);
+        handleSSEResponse(response.clone());
+      }
+
+      return response;
+    };
+    wrapped.__claudeExport = true;
+    return wrapped;
+  }
+
+  // Install immediately at document_start
+  window.fetch = wrapFetch(nativeFetch);
+  console.log(PREFIX, 'Fetch interceptor installed');
+
+  // Re-wrap if framework overwrites us
+  const checker = setInterval(() => {
+    if (!window.fetch.__claudeExport) {
+      console.log(PREFIX, 'Re-wrapping after framework override');
+      window.fetch = wrapFetch(window.fetch);
     }
+  }, 50);
 
-    // --- New reply: POST completion ---
-    if (method === 'POST' && url.includes('/completion')) {
-      handleUserMessage(init?.body);
-      handleSSEResponse(response.clone());
+  // After page load: stop polling, and if we missed history, re-fetch it
+  window.addEventListener('load', () => {
+    // Final re-wrap check
+    if (!window.fetch.__claudeExport) {
+      console.log(PREFIX, 'Final re-wrap after load');
+      window.fetch = wrapFetch(window.fetch);
     }
+    setTimeout(() => clearInterval(checker), 3000);
 
-    return response;
-  };
+    // If history was missed, manually re-fetch
+    setTimeout(() => {
+      if (window.__claudeExportDebug.messages.length === 0) {
+        console.log(PREFIX, 'History missed during load, re-fetching...');
+        refetchHistory();
+      }
+    }, 2000);
+  });
+
+  async function refetchHistory() {
+    try {
+      const chatId = window.location.href.match(/\/chat\/([a-f0-9-]+)/)?.[1];
+      if (!chatId) return;
+      const orgId = document.cookie.match(/lastActiveOrg=([^;]+)/)?.[1] || '';
+      if (!orgId) return;
+      const url = `/api/organizations/${orgId}/chat_conversations/${chatId}`;
+      // Use nativeFetch to avoid double-interception
+      const resp = await nativeFetch(url, { credentials: 'include' });
+      if (resp.ok) {
+        handleHistoryResponse(resp, url);
+        console.log(PREFIX, 'History re-fetch successful');
+      }
+    } catch (e) {
+      console.error(PREFIX, 'History re-fetch failed:', e);
+    }
+  }
 
   // ── History (JSON) ──────────────────────────────────────────────
 

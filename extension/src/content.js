@@ -65,18 +65,46 @@
       return;
     }
 
-    // 1. Try to determine which Anchor the selection is in via DOM
-    let anchorIndex = findAnchorFromDOM(selection);
+    // 1. Detect both ends via DOM, then normalize order
+    const anchorA = findAnchorFromDOM(selection, 'anchor');
+    const anchorB = findAnchorFromDOM(selection, 'focus');
+    console.log(PREFIX, `DOM detection: anchorNode→${anchorA}, focusNode→${anchorB}`);
 
-    // 2. If DOM detection failed, fall back to searching all messages
-    if (anchorIndex === -1) {
-      anchorIndex = findAnchorByTextSearch(selectedText);
-      if (anchorIndex !== -1) {
-        console.log(PREFIX, `DOM detection failed, text search matched Anchor ${anchorIndex}`);
+    // Normalize: startAnchor = lower index, endAnchor = higher index
+    let startAnchor, endAnchor;
+    if (anchorA !== -1 && anchorB !== -1) {
+      startAnchor = Math.min(anchorA, anchorB);
+      endAnchor = Math.max(anchorA, anchorB);
+    } else if (anchorA !== -1) {
+      startAnchor = anchorA;
+      endAnchor = -1;
+    } else if (anchorB !== -1) {
+      startAnchor = anchorB;
+      endAnchor = -1;
+    } else {
+      startAnchor = -1;
+      endAnchor = -1;
+    }
+
+    // 2. Fallback: text-search if DOM detection failed
+    if (startAnchor === -1) {
+      startAnchor = findAnchorByTextSearch(selectedText);
+      if (startAnchor !== -1) {
+        console.log(PREFIX, `DOM start detection failed, text search → Anchor ${startAnchor}`);
+      }
+    }
+    if (endAnchor === -1 && startAnchor !== -1) {
+      endAnchor = findEndAnchorByTextSearch(selectedText, startAnchor);
+      if (endAnchor !== -1 && endAnchor !== startAnchor) {
+        console.log(PREFIX, `DOM end detection failed, text search → Anchor ${endAnchor}`);
       }
     }
 
-    if (anchorIndex === -1) {
+    // If still no end, assume same as start
+    if (endAnchor === -1) endAnchor = startAnchor;
+    console.log(PREFIX, `Final anchors: start=${startAnchor}, end=${endAnchor}`);
+
+    if (startAnchor === -1) {
       // Diagnostic: show why matching failed
       console.log(PREFIX, '── MATCH FAILURE DIAGNOSTIC ──');
       console.log(PREFIX, `Selected text (${selectedText.length} chars): "${selectedText.slice(0, 100)}..."`);
@@ -94,86 +122,186 @@
       return;
     }
 
-    const message = messages[anchorIndex];
-    console.log(PREFIX, `Matched Anchor ${anchorIndex} (${message.role})`);
+    let resultMarkdown, debugPayload;
 
-    // 3. Find the selected text in the raw markdown and expand
-    const result = matchAndExpand(selectedText, message.content);
-    copyToClipboard(result.markdown);
+    if (startAnchor === endAnchor) {
+      // ── Single-anchor export (existing logic) ──
+      const message = messages[startAnchor];
+      console.log(PREFIX, `Single anchor ${startAnchor} (${message.role})`);
+
+      const result = matchAndExpand(selectedText, message.content);
+      resultMarkdown = result.markdown;
+      debugPayload = {
+        anchorIndex: startAnchor,
+        endAnchorIndex: startAnchor,
+        selectedLen: selectedText.length,
+        resultLen: result.markdown.length,
+        expanded: result.expanded,
+        selectedFirst80: selectedText.slice(0, 80),
+        selectedLast80: selectedText.slice(-80),
+        resultFirst80: result.markdown.slice(0, 80),
+        resultLast80: result.markdown.slice(-80),
+      };
+    } else {
+      // ── Multi-anchor export ──
+      console.log(PREFIX, `Multi-anchor export: ${startAnchor}..${endAnchor}`);
+      const result = exportMultiAnchor(selectedText, startAnchor, endAnchor);
+      resultMarkdown = result.markdown;
+      debugPayload = {
+        anchorIndex: startAnchor,
+        endAnchorIndex: endAnchor,
+        anchorCount: endAnchor - startAnchor + 1,
+        selectedLen: selectedText.length,
+        resultLen: result.markdown.length,
+        expanded: true,
+        selectedFirst80: selectedText.slice(0, 80),
+        selectedLast80: selectedText.slice(-80),
+        resultFirst80: result.markdown.slice(0, 80),
+        resultLast80: result.markdown.slice(-80),
+      };
+    }
+
+    copyToClipboard(resultMarkdown);
 
     // Debug: send result back to MAIN world for MCP inspection
-    window.postMessage({ type: 'CLAUDE_EXPORT_DEBUG_RESULT', payload: {
-      anchorIndex,
-      selectedLen: selectedText.length,
-      resultLen: result.markdown.length,
-      expanded: result.expanded,
-      selectedFirst80: selectedText.slice(0, 80),
-      selectedLast80: selectedText.slice(-80),
-      resultFirst80: result.markdown.slice(0, 80),
-      resultLast80: result.markdown.slice(-80),
-    }}, '*');
+    window.postMessage({ type: 'CLAUDE_EXPORT_DEBUG_RESULT', payload: debugPayload }, '*');
 
-    const label = result.expanded ? '(expanded to syntax boundary)' : '';
-    showToast(`Copied from Anchor ${anchorIndex} — ${result.markdown.length} chars ${label}`);
+    const anchorLabel = startAnchor === endAnchor
+      ? `Anchor ${startAnchor}`
+      : `Anchors ${startAnchor}–${endAnchor}`;
+    showToast(`Copied from ${anchorLabel} — ${resultMarkdown.length} chars`);
+  }
+
+  // ── Multi-anchor export ───────────────────────────────────────
+  //    Exports full messages from startIdx to endIdx with role headers
+
+  function exportMultiAnchor(selectedText, startIdx, endIdx) {
+    const parts = [];
+
+    for (let i = startIdx; i <= endIdx; i++) {
+      const msg = messages[i];
+      if (!msg || !msg.content) continue;
+
+      const roleLabel = msg.role === 'user' ? '**User:**' : '**Assistant:**';
+
+      if (i === startIdx) {
+        // First anchor: match from selection start to end of message
+        const result = matchAndExpand(selectedText, msg.content);
+        // If matchAndExpand found something inside this message, use from that start to end of message
+        const startPos = msg.content.indexOf(result.markdown);
+        if (startPos !== -1 && startPos > 0) {
+          // Selection starts mid-message — take from matched position to end
+          const expanded = expandSyntaxBoundary(msg.content, startPos, msg.content.length);
+          parts.push(roleLabel + '\n\n' + msg.content.slice(expanded.start));
+        } else {
+          // Selection starts from beginning of message or match covers full content
+          parts.push(roleLabel + '\n\n' + msg.content);
+        }
+      } else if (i === endIdx) {
+        // Last anchor: match from start of message to selection end
+        const lastLines = selectedText.split('\n').slice(-5).map(l => l.trim()).filter(l => l.length >= 4);
+        let endPos = msg.content.length;
+        for (let li = lastLines.length - 1; li >= 0; li--) {
+          const pos = msg.content.indexOf(lastLines[li]);
+          if (pos !== -1) {
+            endPos = pos + lastLines[li].length;
+            break;
+          }
+        }
+        const expanded = expandSyntaxBoundary(msg.content, 0, endPos);
+        parts.push(roleLabel + '\n\n' + msg.content.slice(0, expanded.end));
+      } else {
+        // Middle anchors: full content
+        parts.push(roleLabel + '\n\n' + msg.content);
+      }
+    }
+
+    return { markdown: parts.join('\n\n---\n\n'), expanded: true };
+  }
+
+  // ── End-anchor text search ────────────────────────────────────
+  //    Finds which message the END of the selection falls in
+
+  function findEndAnchorByTextSearch(selectedText, startAnchor) {
+    // Take last few lines of selection and search in ALL messages
+    const lines = selectedText.split('\n').map(l => l.trim()).filter(l => l.length >= 4);
+    if (lines.length === 0) return startAnchor;
+
+    const tailLines = lines.slice(-Math.min(10, lines.length));
+    let bestIdx = startAnchor;
+    let bestHits = 0;
+
+    for (let i = 0; i < messages.length; i++) {
+      if (!messages[i].content) continue;
+      const hitCount = tailLines.filter(l => messages[i].content.includes(l)).length;
+      if (hitCount > bestHits) {
+        bestHits = hitCount;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx !== startAnchor) {
+      console.log(PREFIX, `End anchor text search → Anchor ${bestIdx} (${bestHits}/${tailLines.length} tail lines hit)`);
+    }
+    return bestIdx;
   }
 
   // ── DOM-based anchor detection ─────────────────────────────────
-  //    Phase 1: best-effort, logs DOM structure for refinement
+  //    Finds the chat container, identifies message children (which have
+  //    data-testid descendants), and returns the index of the child
+  //    containing the selection node. This works for both user and
+  //    assistant messages regardless of their specific data-testid values.
 
-  function findAnchorFromDOM(selection) {
-    const node = selection.anchorNode;
+  function findAnchorFromDOM(selection, which) {
+    // which: 'anchor' = selection start, 'focus' = selection end
+    const node = which === 'focus' ? selection.focusNode : selection.anchorNode;
     if (!node) return -1;
 
     const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
     if (!element) return -1;
 
-    // Try multiple selectors that claude.ai might use
-    const selectors = [
-      '[data-testid^="user-message"]',
-      '[data-testid^="assistant-message"]',
-      '[data-testid*="message"]',
-      '[data-message-id]',
-      '.font-claude-message',
-    ];
-
-    let messageEl = null;
-    for (const sel of selectors) {
-      messageEl = element.closest(sel);
-      if (messageEl) break;
-    }
-
-    if (!messageEl) {
-      // Log DOM ancestry for debugging
-      logDOMAncestry(element);
+    const container = findChatContainer();
+    if (!container) {
+      if (which === 'anchor') logDOMAncestry(element);
       return -1;
     }
 
-    // Find index: count matching siblings before this one
-    const container = findMessageContainer(messageEl);
-    if (!container) return -1;
+    // Walk up from the selection node to find which direct child of container it's in
+    let current = element;
+    while (current && current.parentElement !== container) {
+      current = current.parentElement;
+    }
+    if (!current) return -1;
 
-    const allMessages = container.querySelectorAll(
-      selectors.map(s => `:scope ${s}`).join(', ')
-    );
-
-    for (let i = 0; i < allMessages.length; i++) {
-      if (allMessages[i] === messageEl || allMessages[i].contains(messageEl)) {
-        return i;
-      }
+    // Count message-bearing children (skip spacers/dividers)
+    let idx = 0;
+    for (const child of container.children) {
+      if (child === current) return idx;
+      if (isMessageChild(child)) idx++;
     }
 
     return -1;
   }
 
-  function findMessageContainer(messageEl) {
-    // Walk up to find the scrollable chat container
-    let el = messageEl.parentElement;
+  function findChatContainer() {
+    // Find a user-message element and walk up to the chat container
+    const probe = document.querySelector('[data-testid="user-message"]');
+    if (!probe) return null;
+
+    // The container is the ancestor whose direct children are message wrappers.
+    // Walk up until we find one with many children (alternating user/assistant).
+    let el = probe.parentElement;
     while (el && el !== document.body) {
-      // Heuristic: the container that holds multiple message elements
-      if (el.children.length > 2) return el;
+      if (el.children.length > 4) return el;
       el = el.parentElement;
     }
-    return document.body;
+    return null;
+  }
+
+  function isMessageChild(el) {
+    // Message children have data-testid descendants (action-bar-copy, user-message, etc.)
+    // Spacers/dividers don't
+    return el.querySelector('[data-testid]') !== null;
   }
 
   function logDOMAncestry(element) {
@@ -359,6 +487,18 @@
     const tableResult = needle.includes('\t') ? tableMatch(needle, rawMarkdown) : null;
 
     if (lineResult || tableResult) {
+      // tableMatch may return {text} (cherry-picked rows) or {start,end} (range)
+      if (tableResult?.text) {
+        if (lineResult) {
+          // Combine: line-anchor range + table cherry-pick
+          const lineText = rawMarkdown.slice(lineResult.start, lineResult.end);
+          console.log(PREFIX, `Combined line-anchor[${lineResult.start}..${lineResult.end}] + table cherry-pick`);
+          return { markdown: lineText + '\n\n' + tableResult.text, expanded: true };
+        }
+        console.log(PREFIX, `Table cherry-pick (${tableResult.text.length} chars)`);
+        return { markdown: tableResult.text, expanded: true };
+      }
+
       let s, e;
       if (lineResult && tableResult) {
         s = Math.min(lineResult.start, tableResult.start);
@@ -616,7 +756,7 @@
 
     if (!bestTable || bestScore < Math.max(2, Math.floor(cells.length / 3))) return null;
 
-    // Narrow down to selected rows within the matched table
+    // Narrow down to only selected rows (cherry-pick, not contiguous range)
     const selectedRows = needle.split('\n')
       .map(row => row.split('\t').map(c => c.trim()).filter(c => c.length >= 2))
       .filter(row => row.length >= 1);
@@ -627,39 +767,46 @@
     const tableLines = tableText.split('\n').filter(l => l.length > 0);
     const isSeparator = (line) => /^\|[\s\-:]+\|/.test(line.trim());
 
-    // Match each markdown table row against selected rows
-    let firstMatch = -1, lastMatch = -1;
+    // Identify header and separator lines
+    const headerLines = [];
     for (let ti = 0; ti < tableLines.length; ti++) {
+      if (isSeparator(tableLines[ti])) {
+        // Include everything up to and including first separator as header block
+        for (let h = 0; h <= ti; h++) headerLines.push(tableLines[h]);
+        break;
+      }
+    }
+    // Fallback: if no separator found, use first line as header
+    if (headerLines.length === 0 && tableLines.length > 0) {
+      headerLines.push(tableLines[0]);
+    }
+
+    // Cherry-pick: find which data rows match the selection
+    const matchedDataRows = [];
+    for (let ti = headerLines.length; ti < tableLines.length; ti++) {
       if (isSeparator(tableLines[ti])) continue;
       for (const selRow of selectedRows) {
         const hitCount = selRow.filter(sc => tableLines[ti].includes(sc)).length;
         if (hitCount >= Math.max(1, Math.ceil(selRow.length / 2))) {
-          if (firstMatch === -1) firstMatch = ti;
-          lastMatch = ti;
+          matchedDataRows.push(tableLines[ti]);
           break;
         }
       }
     }
 
-    if (firstMatch === -1) return bestTable; // fallback
+    if (matchedDataRows.length === 0) return bestTable; // fallback
 
-    // Always include header (line 0) + separator for valid markdown table output
-    const startIdx = 0;
-    const endIdx = lastMatch;
-
-    // Calculate char range within the table
-    let pos = 0, rangeEnd = 0;
-    for (let ti = 0; ti < tableLines.length; ti++) {
-      if (ti === endIdx) {
-        rangeEnd = pos + tableLines[ti].length;
-        if (pos + tableLines[ti].length + 1 <= tableText.length) rangeEnd++;
-        break;
-      }
-      pos += tableLines[ti].length + 1;
+    // If ALL data rows matched, return the whole table as a range (no cherry-pick needed)
+    const totalDataRows = tableLines.length - headerLines.length;
+    if (matchedDataRows.length >= totalDataRows) {
+      console.log(PREFIX, `tableMatch: all ${totalDataRows} data rows matched, returning full table`);
+      return bestTable;
     }
 
-    console.log(PREFIX, `tableMatch: narrowed to lines 0..${endIdx} of ${tableLines.length} (${selectedRows.length} selected rows)`);
-    return { start: bestTable.start, end: Math.min(bestTable.start + rangeEnd, bestTable.end) };
+    // Build cherry-picked table: header + separator + only matched rows
+    const result = [...headerLines, ...matchedDataRows].join('\n');
+    console.log(PREFIX, `tableMatch: cherry-picked ${matchedDataRows.length}/${totalDataRows} data rows`);
+    return { text: result };
   }
 
   // ── Clipboard ──────────────────────────────────────────────────
